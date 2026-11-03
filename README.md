@@ -19,7 +19,7 @@ Give your AI assistant real access to your mailbox — read, search, draft, orga
 
 I wanted my Claude Code (and Codex) sessions to understand my inbox: find the last email from a client, pull the PDF they sent, draft a reply, archive the newsletter bulk. After auditing nine existing email MCP implementations I kept finding the same patterns — credentials written to disk in plain text, TLS verification bypassed, OAuth secrets shipped in the binary. `mail-mcp` is what I wish one of them had been. The audit notes live in [`SYNTHESIS.md`](SYNTHESIS.md) for anyone who wants to check the reasoning.
 
-Since v0.3 the codebase has gone through repeated adversarial review rounds — every release ships with the findings closed and the regressions pinned to tests. 181 unit tests + a GreenMail integration suite cover the safety boundaries, not the happy path.
+Since v0.3 the codebase has gone through repeated adversarial review rounds — every release ships with the findings closed and the regressions pinned to tests. 511 unit tests + a 37-test GreenMail integration suite cover the safety boundaries, not the happy path.
 
 ## Highlights
 
@@ -277,7 +277,7 @@ git clone https://github.com/mario-hernandez/mail-mcp
 cd mail-mcp
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
-pytest         # 314 tests covering the safety boundaries
+pytest         # 548 tests (511 unit + 37 GreenMail integration, skipped without a mail server)
 ruff check src tests
 ```
 
