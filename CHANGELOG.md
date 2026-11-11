@@ -15,6 +15,16 @@ minor bump and are called out explicitly.
   decoded with the same policy `get_email` uses (folded lines and mixed
   charsets included); a malformed header falls back to the raw text instead of
   failing the listing, and `sanitize_header` still neutralises CR/LF afterwards.
+- **`search_emails` no longer crashes on accented search text.** Searching
+  for `reunión` or `Begoña` raised UnicodeEncodeError before reaching the
+  server, because every criterion was encoded as ASCII. Non-ASCII searches now
+  declare `CHARSET UTF-8` (ASCII searches are sent exactly as before). Servers
+  that reject it with BADCHARSET — Microsoft 365 does — get a fallback: for
+  subject, sender and recipient the server receives the longest ASCII fragment
+  as a pre-filter and the exact text is checked locally against the decoded
+  envelope (up to 5,000 candidates; beyond that the search asks to be
+  narrowed); body text is sent accent-folded, which Microsoft 365 matches
+  accent-insensitively.
 
 ## [0.7.0] — 2026-09-25
 

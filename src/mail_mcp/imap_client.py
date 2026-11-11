@@ -21,6 +21,7 @@ import email
 import email.policy
 import os
 import re
+import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -406,6 +407,113 @@ def _build_criteria(
     return criteria
 
 
+_ARG_KEYS = {"FROM", "TO", "SUBJECT", "BODY", "SINCE", "BEFORE"}
+_HEADER_KEYS = {"FROM", "TO", "SUBJECT"}
+# Upper bound on candidates filtered locally when the server cannot search
+# non-ASCII text itself (each candidate costs an ENVELOPE fetch).
+MAX_LOCAL_FILTER_CANDIDATES = 5000
+_ENVELOPE_CHUNK = 500
+
+
+def _search_uids(client: IMAPClient, criteria: list) -> list[int]:
+    """Run SEARCH, declaring ``CHARSET UTF-8`` only when a criterion needs it.
+
+    Without a charset imapclient encodes every criterion as ASCII, so a
+    search for ``reunión`` or ``Begoña`` crashed with UnicodeEncodeError
+    before reaching the server. ASCII-only searches keep sending no CHARSET,
+    exactly as before. imapclient sends the non-ASCII values as literals.
+
+    Some servers (Microsoft 365 among them) reject ``CHARSET UTF-8`` with
+    BADCHARSET; for those, :func:`_search_without_utf8` takes over.
+    """
+    if all(not isinstance(c, str) or c.isascii() for c in criteria):
+        return client.search(criteria)
+    try:
+        return client.search(criteria, charset="UTF-8")
+    except Exception as exc:
+        if "BADCHARSET" not in str(exc).upper():
+            raise
+    return _search_without_utf8(client, criteria)
+
+
+def _norm(text: str) -> str:
+    return unicodedata.normalize("NFC", text).casefold()
+
+
+def _fold_accents(text: str) -> str:
+    """``año`` → ``ano``, ``través`` → ``traves`` (drops what has no ASCII form)."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if ch.isascii() and not unicodedata.combining(ch))
+
+
+def _longest_ascii_run(text: str) -> str:
+    runs = re.findall(r"[\x20-\x7e]+", text)
+    return max((r.strip() for r in runs), key=len, default="")
+
+
+def _search_without_utf8(client: IMAPClient, criteria: list) -> list[int]:
+    """Search non-ASCII text on a server that only accepts US-ASCII criteria.
+
+    - SUBJECT / FROM / TO: the server gets the longest ASCII fragment as a
+      pre-filter (``Prueba de envío`` → ``Prueba de env``; IMAP SEARCH is a
+      substring match, so this only widens the set) and the exact text is
+      then checked locally against the decoded ENVELOPE, accents included.
+    - BODY: sent accent-folded (``través`` → ``traves``). Microsoft 365
+      matches body text accent-insensitively, so this finds the same mail;
+      no local check, fetching bodies would be too costly.
+    """
+    server: list = []
+    local: list[tuple[str, str]] = []
+    i = 0
+    while i < len(criteria):
+        key = criteria[i]
+        if key in _ARG_KEYS and i + 1 < len(criteria):
+            value = criteria[i + 1]
+            i += 2
+            if not isinstance(value, str) or value.isascii():
+                server.extend([key, value])
+            elif key in _HEADER_KEYS:
+                fragment = _longest_ascii_run(value)
+                if len(fragment) >= 2:
+                    server.extend([key, fragment])
+                local.append((key, value))
+            else:  # BODY
+                folded = _fold_accents(value).strip()
+                if folded:
+                    server.extend([key, folded])
+            continue
+        server.append(key)
+        i += 1
+    uids = client.search(server or ["ALL"])
+    if not local or not uids:
+        return uids
+    if len(uids) > MAX_LOCAL_FILTER_CANDIDATES:
+        raise ValidationError(
+            f"this server cannot search non-ASCII text itself and {len(uids)} messages "
+            f"would need checking (max {MAX_LOCAL_FILTER_CANDIDATES}); narrow the search "
+            "with since/before or an unaccented word"
+        )
+    kept: list[int] = []
+    ordered = sorted(uids)
+    for start in range(0, len(ordered), _ENVELOPE_CHUNK):
+        chunk = ordered[start : start + _ENVELOPE_CHUNK]
+        fetched = client.fetch(chunk, ["ENVELOPE"])
+        for uid in chunk:
+            env = (fetched.get(uid) or {}).get(b"ENVELOPE")
+            if env is not None and all(_envelope_matches(env, k, v) for k, v in local):
+                kept.append(uid)
+    return kept
+
+
+def _envelope_matches(env: Any, key: str, value: str) -> bool:
+    if key == "SUBJECT":
+        haystack = _decode_mime_header(env.subject) if env.subject else ""
+    else:
+        addrs = (env.from_ if key == "FROM" else env.to) or []
+        haystack = " ".join(_format_address(a) for a in addrs)
+    return _norm(value) in _norm(haystack)
+
+
 def search(
     client: IMAPClient,
     *,
@@ -441,7 +549,7 @@ def search(
         since=since,
         before=before,
     )
-    all_uids = client.search(criteria)
+    all_uids = _search_uids(client, criteria)
     total = len(all_uids)
     uids = sorted(all_uids, reverse=True)[offset : offset + limit]
     if not uids:
