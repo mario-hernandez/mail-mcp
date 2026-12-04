@@ -167,8 +167,8 @@ def test_reply_html_quote_in_both_alternatives():
     )
     assert msg.get_content_type() == "multipart/alternative"
     plain, html = _alternative_parts(msg)
-    assert "wrote:" in plain.get_content()
-    assert "wrote:" in html.get_content()
+    assert "From: Alice <alice@example.com>" in plain.get_content()
+    assert "divRplyFwdMsg" in html.get_content()
     assert "alice@example.com" in html.get_content()
 
 
@@ -197,7 +197,7 @@ def test_reply_html_quote_inserted_before_closing_body():
     )
     _, html = _alternative_parts(msg)
     content = html.get_content()
-    assert content.lower().rindex("wrote:") < content.lower().rindex("</body>")
+    assert content.lower().rindex("divrplyfwdmsg") < content.lower().rindex("</body>")
 
 
 def test_reply_without_html_unchanged():
@@ -432,7 +432,7 @@ def test_reply_quote_insertion_survives_unicode_lower_length_change():
         content = msg.get_body(preferencelist=("html",)).get_content()
         assert content.rstrip().endswith("</body></html>"), content[-60:]
         assert content.count("</body>") == 1
-        assert content.rindex("wrote:") < content.rindex("</body>")
+        assert content.rindex("divRplyFwdMsg") < content.rindex("</body>")
 
 
 def test_reply_quote_insertion_handles_uppercase_body_tag():
@@ -444,7 +444,7 @@ def test_reply_quote_insertion_handles_uppercase_body_tag():
         include_original_quote=True,
     )
     content = msg.get_body(preferencelist=("html",)).get_content()
-    assert content.rindex("wrote:") < content.rindex("</BODY>")
+    assert content.rindex("divRplyFwdMsg") < content.rindex("</BODY>")
 
 
 def test_update_draft_tolerates_unknown_charset_in_html_part(monkeypatch):

@@ -7,6 +7,39 @@ minor bump and are called out explicitly.
 
 ## [Unreleased]
 
+### Changed
+- **`reply_draft` now quotes the whole previous thread, like Outlook.**
+  Until now a reply carried only an "On …, X wrote:" line, so every reply
+  written through mail-mcp dropped the conversation's history. The previous
+  message is now quoted below the caller's text with Outlook's layout — a
+  rule, the From / Sent / To / Cc / Subject block and its full body: the
+  HTML (inside `<body>`, its `<style>` kept, `<script>` dropped) with its
+  inline images re-attached by Content-ID, and the plain text in the
+  text/plain part. That body carries the earlier levels, so the entire
+  thread survives. The quote is built server-side from the original's bytes
+  and never returned to the model (the response carries `quoted_thread`,
+  not content). Replying to an HTML message with a plain-text `body` now
+  writes the reply in HTML (`html_from_text: true`) so the quote keeps its
+  formatting and the HTML signature applies. `include_original_quote=false`
+  still drafts a reply with no quote at all. New module `quoting.py`.
+- **`update_draft` keeps a draft's quoted thread under a replaced body**
+  (new `keep_quote`, default true): the caller passes only the new text and
+  the draft's quote — found by the same detection signature placement uses,
+  for drafts from mail-mcp, Outlook, Gmail, Apple Mail or Thunderbird — is
+  put back whole below it, inline images included (once, even when
+  `attachments` is replaced). A copy of that quote pasted into the new body
+  (read back with `get_email`, possibly truncated) is recognised by its
+  content, not its shape, and replaced by the complete one; text of the
+  caller's that merely looks like a quote is never cut; a copy edited on
+  purpose is kept as sent (`quote: "yours"` plus a note).
+  `keep_quote=false` replaces the whole body as before.
+- The original's HTML is reduced to its body in linear time (no regex that
+  spans an opening and a closing tag), so a hostile message cannot stall
+  `reply_draft`; every HTML part of the original's body is quoted (Apple
+  Mail splits a body around an attachment), an HTML part with nothing
+  visible counts as absent, and the quote's images go in as
+  `Content-Disposition: inline`, never as attachments of the reply.
+
 ### Fixed
 - **`search_emails` and `list_drafts` now decode RFC 2047 subjects and sender
   names.** IMAP ENVELOPE returns header values as they sit in the message, so

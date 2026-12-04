@@ -358,9 +358,9 @@ def test_reply_signature_sits_between_reply_and_quote(tmp_path, monkeypatch):
     assert out["signature"] == "added"
     msg = _parse(captured["bytes"])
     plain = msg.get_body(("plain",)).get_content()
-    assert plain.index("Agreed.") < plain.index("-- \nAda Lovelace") < plain.index("wrote:")
+    assert plain.index("Agreed.") < plain.index("-- \nAda Lovelace") < plain.index("_" * 32 + "\nFrom:")
     html = msg.get_body(("html",)).get_content()
-    assert html.index("Agreed.") < html.index("sig-root") < html.index("wrote:") < html.rindex("</body>")
+    assert html.index("Agreed.") < html.index("sig-root") < html.index("divRplyFwdMsg") < html.rindex("</body>")
 
 
 def test_forward_with_comment_html_gets_rich_signature(tmp_path, monkeypatch):

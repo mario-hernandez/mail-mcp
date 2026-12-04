@@ -133,6 +133,12 @@ DRAFTS (always enabled — preferred write path):
   - save_draft, reply_draft, forward_draft, update_draft
   - A draft lands in the user's Drafts mailbox; they review and send from
     their own mail client. Prefer drafts over send_email.
+  - Answering a message: ALWAYS use reply_draft (not save_draft with
+    in_reply_to). It threads the reply and quotes the whole previous
+    message below your text, Outlook-style, so the conversation's history
+    travels with it. Pass only YOUR text in body — never paste the earlier
+    thread. To change a reply draft's text, call update_draft with only the
+    new text: it keeps the quote (keep_quote, default true).
   - Signatures: check get_account_info → signature. If the account has one
     (html or text) and its mode is "ask" (the default), ASK the user whether
     to add it before save_draft / reply_draft / forward_draft / send_email
@@ -357,7 +363,9 @@ def build_server(cfg: Config | None = None) -> Server:
                 name="update_draft",
                 description=(
                     "Edit an existing draft in place. Safely replaces the draft via "
-                    "APPEND-then-DELETE, preserving the Message-ID by default."
+                    "APPEND-then-DELETE, preserving the Message-ID by default. "
+                    "A reply draft keeps its quoted thread below a new body "
+                    "(keep_quote): pass only your new text."
                 ),
                 inputSchema=UpdateDraftInput.model_json_schema(),
                 annotations={"readOnlyHint": False, "destructiveHint": False},
@@ -369,12 +377,15 @@ def build_server(cfg: Config | None = None) -> Server:
             Tool(
                 name="reply_draft",
                 description=(
-                    "Draft a reply to an existing message. Threading headers "
-                    "(In-Reply-To, References, Subject 'Re: …') are derived "
-                    "from the original; the original body is NOT re-read into "
-                    "the model context, only an attribution header is added. "
-                    "Replying to an HTML thread? Pass body_html to keep the "
-                    "conversation's formatting."
+                    "Draft a reply to an existing message, keeping the whole "
+                    "thread. Threading headers (In-Reply-To, References, "
+                    "Subject 'Re: …') are derived from the original, and the "
+                    "previous message is quoted below your text Outlook-style "
+                    "(From / Sent / To / Cc / Subject + its full body with "
+                    "inline images), so the earlier history travels with the "
+                    "reply. The quote is built server-side and never returned "
+                    "to you. Pass only your own text; replying to an HTML "
+                    "message with plain `body` produces an HTML reply."
                 ),
                 inputSchema=ReplyDraftInput.model_json_schema(),
                 annotations={"readOnlyHint": False, "destructiveHint": False},

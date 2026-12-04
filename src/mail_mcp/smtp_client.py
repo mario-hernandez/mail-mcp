@@ -16,13 +16,12 @@ from __future__ import annotations
 
 import email
 import email.policy
-import html as _html_lib
-import re
 import smtplib
 from email.message import EmailMessage
-from email.utils import formataddr, formatdate, getaddresses, make_msgid, parseaddr
+from email.utils import formatdate, getaddresses, make_msgid
 from typing import Any
 
+from . import quoting
 from .config import AccountModel
 from .safety.tls import create_tls_context
 from .safety.validation import (
@@ -33,8 +32,6 @@ from .safety.validation import (
 
 RE_PREFIX = "Re: "
 FWD_PREFIX = "Fwd: "
-MAX_QUOTED_LINES = 400
-_CLOSING_BODY_RE = re.compile(r"</body\s*>", re.IGNORECASE)
 
 
 class PartialDeliveryError(RuntimeError):
@@ -130,18 +127,24 @@ def _attach_files(msg: EmailMessage, resolved_attachments: list) -> None:
         msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=att.filename)
 
 
-def carry_over_attachments(src: EmailMessage, dst: EmailMessage) -> int:
+def carry_over_attachments(
+    src: EmailMessage, dst: EmailMessage, *, skip: set[int] | None = None,
+) -> int:
     """Copy every attachment-like part from ``src`` onto ``dst``.
 
     Used by :func:`update_draft` to preserve a draft's attachments when
     the caller updates only headers/body. Returns the number of parts
     carried over. ``message/rfc822`` parts are re-attached as
     :class:`EmailMessage` objects so the body survives the round-trip.
+    ``skip`` holds the ``id()`` of parts already placed elsewhere (the
+    inline images of a kept quote) so they are not added twice.
     """
     from .imap_client import _iter_attachments  # local import — avoid cycle
 
     count = 0
     for part in _iter_attachments(src):
+        if skip and id(part) in skip:
+            continue
         ctype = part.get_content_type()
         filename = part.get_filename()
         if ctype == "message/rfc822":
@@ -299,20 +302,26 @@ def build_reply_message(
     include_original_quote: bool = True,
     attachments: list | None = None,
     body_html: str | None = None,
+    original: EmailMessage | None = None,
 ) -> EmailMessage:
     """Assemble a reply whose threading headers match ``original_headers``.
 
     The subject is prefixed with ``Re: `` unless already present. ``In-Reply-To``
     is set to the original ``Message-ID`` and the new ``References`` header
-    appends it to the existing chain. When ``include_original_quote`` is true
-    the original body (short, quoted with ``> ``) is included — **the caller**
-    provides that text; this function does not re-parse the original to avoid
-    dragging adversary-controlled content back through the LLM.
+    appends it to the existing chain.
 
-    With ``body_html`` the reply becomes ``multipart/alternative``. The
-    attribution quote is appended to BOTH alternatives (HTML-escaped in the
-    html one) so the two parts stay consistent — mismatched alternatives are
-    a spam-filter signal and confuse recipients who switch views.
+    With ``include_original_quote`` the previous message is quoted below the
+    caller's text the way Outlook does it (see :mod:`mail_mcp.quoting`): a
+    rule, a From / Sent / To / Cc / Subject block and, when ``original`` is
+    given, its whole body — HTML with its inline images in the HTML part,
+    plain text in the text part. That body usually carries the earlier
+    thread, so the reply keeps the entire conversation. The quote is built
+    here, from the original's bytes; it is never returned to the model.
+
+    With ``body_html`` the reply becomes ``multipart/alternative`` and the
+    quote goes into BOTH alternatives so they stay consistent — mismatched
+    alternatives are a spam-filter signal and confuse recipients who switch
+    views.
     """
     recipients = _reply_recipients(from_addr, original_headers, extra_to, reply_all)
     subject_raw = original_headers.get("Subject", "") or ""
@@ -322,14 +331,15 @@ def build_reply_message(
     prior_refs = original_headers.get("References", "").split()
     references = prior_refs + ([in_reply_to] if in_reply_to else [])
 
-    body = body_text.rstrip()
+    body = body_text
     html_body = body_html
+    quote = None
     if include_original_quote:
-        quote = _quote(original_headers, body_text_limit_lines=MAX_QUOTED_LINES)
-        body += "\n\n" + quote
+        quote = quoting.build_quote(original_headers, original)
+        body = quoting.append_text_quote(body, quote.text)
         if html_body:
-            html_body = _append_quote_html(html_body, quote)
-    return build_message(
+            html_body = quoting.append_html_quote(html_body, quote.html)
+    msg = build_message(
         from_addr=from_addr,
         to=recipients["to"],
         cc=recipients["cc"] if reply_all else (cc or None),
@@ -340,6 +350,9 @@ def build_reply_message(
         attachments=attachments,
         body_html=html_body,
     )
+    if quote is not None and html_body:
+        quoting.attach_inline_parts(msg, quote.inline_parts)
+    return msg
 
 
 def build_forward_message(
@@ -420,40 +433,6 @@ def _first_message_id(raw: str) -> str | None:
     if raw.startswith("<") and raw.endswith(">"):
         return raw
     return None
-
-
-def _quote(headers: dict[str, str], *, body_text_limit_lines: int) -> str:
-    """Produce a short attribution header for the quoted reply body.
-
-    We deliberately do *not* re-include the original body verbatim — the
-    caller decides what to quote. This just prefixes a ``On <date>, <name>
-    wrote:`` line so threading is visually clear in the draft.
-    """
-    date = headers.get("Date", "") or ""
-    name, addr = parseaddr(headers.get("From", ""))
-    who = formataddr((name, addr)) if (name or addr) else "the original sender"
-    return f"On {date}, {who} wrote:\n"
-
-
-def _append_quote_html(body_html: str, quote_text: str) -> str:
-    """Append the attribution quote to an HTML body, escaped.
-
-    The quote contains adversary-controlled header values (From, Date), so
-    every line is HTML-escaped before insertion. When the body is a complete
-    document the block is inserted before the closing ``</body>`` tag to keep
-    it well-formed; otherwise it is appended.
-    """
-    quote_html = "<br>\n".join(_html_lib.escape(line) for line in quote_text.splitlines())
-    block = f'<br><br><div class="quote-attribution">{quote_html}</div>'
-    # Case-insensitive search on the ORIGINAL string. Never compute the index
-    # on a .lower() copy: str.lower() does not preserve length (U+0130 'İ'
-    # lowers to two characters), so a lowered-string offset lands mid-tag and
-    # corrupts the HTML.
-    matches = list(_CLOSING_BODY_RE.finditer(body_html))
-    if matches:
-        idx = matches[-1].start()
-        return body_html[:idx] + block + body_html[idx:]
-    return body_html + block
 
 
 def looks_like_html(text: str) -> bool:

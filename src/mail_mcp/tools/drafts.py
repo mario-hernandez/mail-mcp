@@ -9,7 +9,7 @@ prefer ``save_draft`` / ``reply_draft`` / ``forward_draft`` over
 
 from __future__ import annotations
 
-from .. import imap_client, smtp_client
+from .. import imap_client, quoting, smtp_client
 from ..config import AccountModel, Config
 from ..credentials import resolve_auth
 from ..safety.attachments import resolve_many
@@ -130,17 +130,38 @@ def save_draft(cfg: Config, params: SaveDraftInput) -> dict:
 
 
 def reply_draft(cfg: Config, params: ReplyDraftInput) -> dict:
+    import email as _email
+    import email.policy as _policy
+
     acct = cfg.account(params.account)
-    # Sign the caller's text BEFORE the builder appends the attribution quote,
-    # so the signature sits between the reply and the quote — and before
-    # connecting, so an undecided signature (SIGNATURE_CHOICE_REQUIRED) costs
-    # nothing.
+    # Sign the caller's text BEFORE the builder appends the quoted thread, so
+    # the signature sits between the reply and the quote — and before
+    # connecting, so an undecided signature (SIGNATURE_CHOICE_REQUIRED) is
+    # caught without touching the server in the usual case. (An image-only
+    # signature can only apply to the HTML part, so a plain-text reply that
+    # turns into HTML below raises it after connecting; nothing is saved.)
     signed = sign_body(cfg, acct, params.include_signature, params.body, params.body_html)
     creds = resolve_auth(acct)
+    html_from_text = False
     with imap_client.connect(acct, creds) as c:
-        _raw, headers = imap_client.fetch_raw_message(
+        raw, headers = imap_client.fetch_raw_message(
             c, mailbox=params.mailbox, uid=params.uid,
         )
+        original = _email.message_from_bytes(raw, policy=_policy.default)
+        if (
+            params.include_original_quote
+            and not params.body_html
+            and not smtp_client.looks_like_html(params.body)
+            and quoting.original_bodies(original)[1] is not None
+        ):
+            # Answering an HTML message: reply in HTML like Outlook does, so
+            # the quoted thread keeps its formatting and images. Same signing
+            # decision as above; the HTML part gets the rich signature.
+            signed = sign_body(
+                cfg, acct, params.include_signature, params.body,
+                quoting.text_to_html(params.body),
+            )
+            html_from_text = True
         msg = smtp_client.build_reply_message(
             from_addr=acct.email,
             original_headers=headers,
@@ -150,6 +171,7 @@ def reply_draft(cfg: Config, params: ReplyDraftInput) -> dict:
             reply_all=params.reply_all,
             include_original_quote=params.include_original_quote,
             body_html=signed.html,
+            original=original,
         )
         drafts_mailbox, draft_uid = imap_client.save_draft(
             c, account=acct, message_bytes=bytes(msg),
@@ -161,8 +183,11 @@ def reply_draft(cfg: Config, params: ReplyDraftInput) -> dict:
         "message_id": msg["Message-ID"],
         "in_reply_to": msg.get("In-Reply-To"),
         "subject": msg.get("Subject"),
+        "quoted_thread": params.include_original_quote,
         **_signature_fields(signed.status),
     }
+    if html_from_text:
+        response["html_from_text"] = True
     if not params.body_html and smtp_client.looks_like_html(params.body):
         response["html_warning"] = _HTML_IN_BODY_WARNING
     return response
@@ -231,6 +256,8 @@ def update_draft(cfg: Config, params: UpdateDraftInput) -> dict:
         new_body_subtype = "plain"
         new_body_html = params.body_html
         signature_status = None
+        kept = None
+        quote_status = None
         if params.body is not None:
             # A replaced body is a freshly written message: sign it like
             # save_draft would (idempotent, so a body read back from a signed
@@ -239,9 +266,33 @@ def update_draft(cfg: Config, params: UpdateDraftInput) -> dict:
             # write: the decision is the user's, never inferred from the old
             # draft (its content cannot tell a declined signature from one
             # inside quoted text). The agent passes the choice the user made.
-            signed = sign_body(cfg, acct, params.include_signature, params.body, params.body_html)
+            body_text, body_html = params.body, params.body_html
+            text_status = html_status = "none"
+            if params.keep_quote:
+                kept, had_html = _existing_quote(cfg, acct, original)
+            if kept is not None:
+                # The caller writes only the new text; the draft's quote is put
+                # back whole below it. A copy of that quote pasted into the new
+                # body (read back with get_email, maybe truncated) is cut
+                # first; anything else in the body is the caller's and stays.
+                body_text, text_status = quoting.strip_pasted_quote(
+                    body_text, quoting.text_variants(kept),
+                )
+                quote_html = kept.html or quoting.plain_quote_as_html(kept.text)
+                if body_html:
+                    body_html, html_status = quoting.strip_pasted_html_quote(body_html, quote_html)
+                elif (kept.html or had_html) and not smtp_client.looks_like_html(body_text):
+                    body_html = quoting.text_to_html(body_text)
+                    html_status = text_status
+            signed = sign_body(cfg, acct, params.include_signature, body_text, body_html)
             new_body, new_body_html = signed.text, signed.html
             signature_status = signed.status
+            if kept is not None:
+                if text_status != "edited":
+                    new_body = quoting.append_text_quote(new_body, kept.text)
+                if new_body_html and html_status != "edited":
+                    new_body_html = quoting.append_html_quote(new_body_html, quote_html)
+                quote_status = "yours" if "edited" in (text_status, html_status) else "kept"
         else:
             # _safe_get_content, never .get_content(): drafts written by other
             # clients can declare unknown/malformed charsets (LookupError),
@@ -276,11 +327,20 @@ def update_draft(cfg: Config, params: UpdateDraftInput) -> dict:
             body_subtype=new_body_subtype,
             body_html=new_body_html,
         )
+        # Inline images of a kept quote travel with its HTML (related parts),
+        # whatever the caller asked for the attachments.
+        quote_images = (
+            quoting.inline_parts_for(original, quoting.referenced_cids(new_body_html))
+            if kept is not None and new_body_html else []
+        )
+        quoting.attach_inline_parts(msg, quote_images)
         if params.attachments is None:
             # Preserve the original's attachments — caller did not opt in to
             # a replacement set. Empty list means "explicitly clear", which
             # is honoured by passing ``[]`` to ``resolve_many`` above.
-            smtp_client.carry_over_attachments(original, msg)
+            smtp_client.carry_over_attachments(
+                original, msg, skip=set(map(id, quote_images)),
+            )
         if params.preserve_message_id and original.get("Message-ID"):
             del msg["Message-ID"]
             msg["Message-ID"] = original["Message-ID"]
@@ -299,9 +359,50 @@ def update_draft(cfg: Config, params: UpdateDraftInput) -> dict:
     }
     if signature_status is not None:
         response.update(_signature_fields(signature_status))
+    if quote_status == "kept":
+        response["quote"] = "kept"
+    elif quote_status == "yours":
+        response["quote"] = "yours"
+        response["note"] = (
+            "The body you passed carries its own copy of the draft's quoted "
+            "thread that differs from it, so it was kept exactly as you sent "
+            "it. To edit only your text, pass just your new text and the "
+            "draft's full quote is put back below it."
+        )
     if warning:
         response["warning"] = warning
     return response
+
+
+def _existing_quote(cfg: Config, acct: AccountModel, draft) -> tuple[quoting.Quote | None, bool]:
+    """(the quoted thread already in ``draft``, whether the draft had HTML)."""
+    text_part = draft.get_body(preferencelist=("plain",))
+    html_part = draft.get_body(preferencelist=("html",))
+    text = imap_client._safe_get_content(text_part) if text_part is not None else ""
+    html = imap_client._safe_get_content(html_part) if html_part is not None else ""
+    text_quote = (
+        quoting.split_text(text, acct.email, quoting.signature_text(cfg, acct))[1]
+        if text.strip() else ""
+    )
+    html_quote = quoting.split_html(html)[1] if html.strip() else ""
+    if html_quote.strip():
+        # A draft from another client styles its quote from <head> (Outlook's
+        # MsoNormal rules); the head is replaced, so the rules travel with it.
+        html_quote += quoting.head_styles(html)
+    if not text_quote.strip() and not html_quote.strip():
+        return None, html_part is not None
+    if not text_quote.strip() and text.strip():
+        # The HTML quote is known; find where the same thread starts in the
+        # text part ('>'-quoted by Gmail / Apple Mail, a rule-less block by
+        # Outlook desktop — shapes the structural detection leaves alone).
+        index, _status = quoting.find_quote_copy(
+            text, [imap_client._html_to_text(html_quote)],
+        )
+        if index is not None:
+            text_quote = "\n".join(text.split("\n")[index:])
+    if not text_quote.strip():
+        text_quote = quoting.TEXT_RULE + "\n" + imap_client._html_to_text(html_quote)
+    return quoting.Quote(text=text_quote, html=html_quote), html_part is not None
 
 
 def _delete_old_draft_uid_safely(

@@ -270,6 +270,17 @@ class UpdateDraftInput(_AccountScoped):
         default=True,
         description="Keep the original Message-ID so threaded replies still reference it.",
     )
+    keep_quote: bool = Field(
+        default=True,
+        description=(
+            "When the draft carries a quoted thread (a reply_draft, or a "
+            "reply written in Outlook / Gmail / Apple Mail), keep that quote "
+            "below the new body. Pass only your own new text in `body`; a "
+            "quote pasted into it (e.g. read back with get_email, possibly "
+            "truncated) is replaced by the draft's complete one. Set false "
+            "to replace the whole body, quote included."
+        ),
+    )
 
 
 class SendDraftInput(_AccountScoped):
@@ -288,16 +299,22 @@ class SendDraftInput(_AccountScoped):
 class ReplyDraftInput(_AccountScoped):
     mailbox: str = Field(default="INBOX", max_length=255, description="Mailbox holding the original message.")
     uid: int = Field(ge=1, description="UID of the original message within the mailbox.")
-    body: str = Field(max_length=200_000, description="The reply body you want to draft.")
+    body: str = Field(
+        max_length=200_000,
+        description=(
+            "Only YOUR reply text. Do not paste the previous message: the "
+            "server quotes the whole thread below it (include_original_quote)."
+        ),
+    )
     body_html: str | None = Field(
         default=None,
         max_length=500_000,
         description=(
             "HTML reply body. When set, the reply is multipart/alternative "
-            "with `body` as the text/plain fallback. Useful when replying "
-            "to an HTML thread (a plain-text reply breaks the conversation's "
-            "formatting in Outlook). The attribution quote is appended to "
-            "both alternatives automatically."
+            "with `body` as the text/plain fallback. Optional even for HTML "
+            "threads: when the original is HTML and you pass only `body`, "
+            "the reply is written in HTML from your text, like Outlook does. "
+            "The quoted thread goes into both alternatives automatically."
         ),
     )
     reply_all: bool = Field(
@@ -308,13 +325,20 @@ class ReplyDraftInput(_AccountScoped):
     cc: list[str] | None = Field(default=None, description="Explicit Cc list when reply_all is false.")
     include_original_quote: bool = Field(
         default=True,
-        description="Prefix the draft with a 'On <date>, <sender> wrote:' attribution.",
+        description=(
+            "Quote the previous message below your reply, Outlook-style: a "
+            "rule, its From / Sent / To / Cc / Subject block and its whole "
+            "body (HTML with inline images, or plain text), which carries "
+            "the earlier thread — so the recipient keeps the entire "
+            "conversation. Built server-side; never returned to you. Set "
+            "false only for a fresh message without history."
+        ),
     )
     include_signature: bool | None = Field(
         default=None,
         description=(
             "Add the account's signature after your text and before the "
-            "attribution line, like Outlook? If the account has one in mode "
+            "quoted thread, like Outlook? If the account has one in mode "
             "'ask' (the default), ask the user and pass true or false "
             "(SIGNATURE_CHOICE_REQUIRED otherwise); mode 'auto' defaults to "
             "true. Never added twice. Pass body_html for the rich signature."
