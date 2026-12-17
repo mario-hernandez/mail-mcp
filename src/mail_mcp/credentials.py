@@ -37,6 +37,13 @@ class AuthCredential:
     secret: str
 
 
+def _is_stored_refresh_token(alias: str, token: str) -> bool:
+    try:
+        return keyring_store.get_refresh_token(alias) == token
+    except RuntimeError:
+        return False  # gone, or another process is writing it right now
+
+
 def resolve_auth(account: AccountModel) -> AuthCredential:
     """Return a ready-to-use credential for ``account``.
 
@@ -103,6 +110,14 @@ def resolve_auth(account: AccountModel) -> AuthCredential:
                 # through the same failure on every call; discard it so the next
                 # ``mail-mcp init`` run starts clean.
                 if getattr(exc, "code", None) == "invalid_grant":
+                    # The per-alias lock only covers this process. If another
+                    # one replaced the token meanwhile, the stored one is not
+                    # the one Microsoft refused: keep it.
+                    if not _is_stored_refresh_token(account.alias, refresh):
+                        raise RuntimeError(
+                            f"the sign-in for {account.alias!r} was renewed by another "
+                            "mail-mcp process at the same time; try again."
+                        ) from exc
                     keyring_store.delete_refresh_token(account.alias)
                     oauth.clear_cache(account.alias)
                     raise RuntimeError(

@@ -5,6 +5,9 @@ Windows Credential Manager rejects a credential blob over 2560 bytes and the
 characters failed with ``WinError 1783`` and ``mail-mcp init`` crashed after a
 successful Microsoft 365 sign-in. The fake backend below enforces the same cap
 on every platform, so the regression is caught on Linux/macOS CI too.
+
+The split is Windows-only: on macOS and Linux the stored layout must stay
+exactly as it was, because processes running older code share the keyring.
 """
 
 from __future__ import annotations
@@ -43,10 +46,29 @@ class WindowsLikeKeyring(KeyringBackend):
             raise PasswordDeleteError("not found") from None
 
 
+class UncappedKeyring(WindowsLikeKeyring):
+    """macOS Keychain / Secret Service: no per-entry cap worth caring about."""
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        self.store[(service, username)] = password
+
+
 @pytest.fixture
-def backend():
+def backend(monkeypatch):
     previous = keyring.get_keyring()
+    monkeypatch.setattr(keyring_store, "_splits_long_tokens", lambda: True)
     fake = WindowsLikeKeyring()
+    keyring.set_keyring(fake)
+    try:
+        yield fake
+    finally:
+        keyring.set_keyring(previous)
+
+
+@pytest.fixture
+def uncapped_backend():
+    previous = keyring.get_keyring()
+    fake = UncappedKeyring()
     keyring.set_keyring(fake)
     try:
         yield fake
@@ -115,3 +137,16 @@ def test_aliases_do_not_share_parts(backend):
     keyring_store.set_refresh_token("home", "y" * 2100)
     assert keyring_store.get_refresh_token("work") == LONG_TOKEN
     assert keyring_store.get_refresh_token("home") == "y" * 2100
+
+
+@pytest.mark.parametrize(("platform", "splits"), [("win32", True), ("darwin", False), ("linux", False)])
+def test_only_windows_splits_long_tokens(uncapped_backend, monkeypatch, platform, splits):
+    monkeypatch.setattr(keyring_store.sys, "platform", platform)
+    keyring_store.set_refresh_token("work", LONG_TOKEN)
+    entry = uncapped_backend.store[("mail-mcp:work:refresh_token", "oauth2")]
+    if splits:
+        assert entry == "chunked:3"
+    else:
+        # What code without the split layout reads is the token itself.
+        assert uncapped_backend.store == {("mail-mcp:work:refresh_token", "oauth2"): LONG_TOKEN}
+    assert keyring_store.get_refresh_token("work") == LONG_TOKEN
