@@ -249,6 +249,41 @@ def test_resolve_auth_invalid_grant_clears_refresh_token(monkeypatch: pytest.Mon
     assert "ox" not in stored
 
 
+@pytest.mark.parametrize("after", ["ROTATED_BY_ANOTHER_PROCESS", None])
+def test_resolve_auth_invalid_grant_keeps_a_token_that_changed(
+    monkeypatch: pytest.MonkeyPatch, after: str | None
+) -> None:
+    """Only the refused token may be deleted, never one written meanwhile."""
+    oauth.clear_cache()
+    reads = iter(["REFUSED", after])
+    deleted: list[str] = []
+
+    def _get(alias: str) -> str:
+        value = next(reads)
+        if value is None:  # half-written by another process
+            raise RuntimeError("refresh token in keyring is incomplete")
+        return value
+
+    def _fake_refresh(**_: str) -> oauth.TokenBundle:
+        raise oauth.OAuthError("token acquisition failed: AADSTS9002313", code="invalid_grant")
+
+    monkeypatch.setattr(keyring_store, "get_refresh_token", _get)
+    monkeypatch.setattr(keyring_store, "delete_refresh_token", lambda a: deleted.append(a))
+    monkeypatch.setattr(oauth, "acquire_token_by_refresh_token", _fake_refresh)
+    acct = AccountModel(
+        alias="ox",
+        email="o@example.com",
+        imap_host="outlook.office365.com",
+        smtp_host="smtp-mail.outlook.com",
+        auth="oauth-microsoft",
+        oauth_client_id="cid",
+        oauth_tenant="tid",
+    )
+    with pytest.raises(RuntimeError, match="try again"):
+        resolve_auth(acct)
+    assert deleted == []
+
+
 def test_resolve_auth_other_oauth_error_keeps_refresh_token(monkeypatch: pytest.MonkeyPatch) -> None:
     """Transient/recoverable errors (e.g. network) must NOT delete the refresh token."""
     oauth.clear_cache()

@@ -135,6 +135,21 @@ the app to multi-tenant if that is intentional.
 `offline_access` was not granted. Add it in API permissions → Grant admin
 consent → re-run `mail-mcp init`.
 
+### `WinError 1783 … CredWrite … The stub received bad data` on Windows
+Seen at the very end of `mail-mcp init`, after the IMAP and SMTP checks pass:
+the refresh token is longer than one Windows Credential Manager entry
+(2560 bytes). Since 20 December 2026, `main` splits a refresh token that does
+not fit across several keyring entries (`mail-mcp:<alias>:refresh_token`,
+`…:0`, `…:1`, …). It still reports version 0.7.0 until the next release, so
+pip will not reinstall it over a 0.7.0 install from git unless you force it:
+
+```bash
+pip install --force-reinstall --no-deps "git+https://github.com/mario-hernandez/mail-mcp.git@main"
+```
+
+(`git pull` is enough for an editable checkout.) Then re-run `mail-mcp init`.
+`cmdkey /list:mail-mcp*` shows the entries.
+
 ### `AUTHENTICATE failed` on a live OAuth call
 The access token expired and the refresh token was revoked (happens after
 a password reset, conditional access policy change, or 90 days idle). Run
