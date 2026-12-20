@@ -10,8 +10,9 @@ Windows Credential Manager caps a credential blob at 2560 bytes and
 ``keyring`` stores the value as UTF-16, so anything longer than 1280
 characters is rejected with ``WinError 1783`` ("The stub received bad
 data"). Microsoft 365 refresh tokens are routinely longer than that, so **on
-Windows only** a long refresh token is split across several entries: the main
-entry holds a ``chunked:<n>`` header and the parts live under
+Windows only** a refresh token that does not fit in one entry is split across
+several entries: the main entry holds a ``chunked:<n>`` header and the parts
+live under
 ``<service>:0`` … ``<service>:<n-1>``. macOS and Linux have no such cap and
 always keep the single entry. That matters beyond tidiness: one entry is
 replaced in one write, and a running process that predates the split layout
@@ -35,8 +36,11 @@ SERVICE_PREFIX = "mail-mcp"
 # sentinel ("oauth2") so the two never collide in the keyring.
 REFRESH_TOKEN_USERNAME = "oauth2"  # noqa: S105 — sentinel keyring username, not a credential
 
+# Windows Credential Manager's CRED_MAX_CREDENTIAL_BLOB_SIZE, in bytes; the
+# ``keyring`` Windows backend stores the value as UTF-16.
+_WINDOWS_ENTRY_LIMIT = 2560
 # Longest refresh-token piece stored in one keyring entry: 1000 characters is
-# 2000 bytes in UTF-16, under Windows Credential Manager's 2560-byte cap.
+# 2000 bytes in UTF-16, under that cap.
 REFRESH_TOKEN_CHUNK_SIZE = 1000
 _CHUNK_HEADER = "chunked:"
 
@@ -111,6 +115,10 @@ def _splits_long_tokens() -> bool:
     return sys.platform == "win32"
 
 
+def _fits_one_windows_entry(token: str) -> bool:
+    return len(token.encode("utf-16-le")) <= _WINDOWS_ENTRY_LIMIT
+
+
 def _chunk_service(ref: KeyringRef, index: int) -> str:
     return f"{ref.refresh_service}:{index}"
 
@@ -132,26 +140,29 @@ def set_refresh_token(alias: str, token: str) -> None:
     overwriting the other. Refresh tokens are long-lived secrets; callers
     must never log or print the returned value.
 
-    On Windows a token longer than ``REFRESH_TOKEN_CHUNK_SIZE`` is split
-    across several entries (see the module docstring) and parts left over
-    from a previous, longer token are removed. Elsewhere it is always one
-    entry.
+    On Windows a token that does not fit in one entry (more than 2560 bytes
+    in UTF-16, i.e. 1280 ASCII characters) is split into
+    ``REFRESH_TOKEN_CHUNK_SIZE``-character parts (see the module docstring),
+    and parts left over from a previous, longer token are removed. A token
+    that fits stays in one entry, exactly as older versions stored it, so a
+    process still running older code keeps reading it. Elsewhere it is
+    always one entry.
     """
     validate_alias(alias)
     if not token:
         raise ValidationError("refresh token must not be empty")
     ref = KeyringRef(alias)
-    size = REFRESH_TOKEN_CHUNK_SIZE
-    parts = [token[i : i + size] for i in range(0, len(token), size)]
     try:
         if not _splits_long_tokens():
             keyring.set_password(ref.refresh_service, REFRESH_TOKEN_USERNAME, token)
             return
         old_count = _chunk_count(keyring.get_password(ref.refresh_service, REFRESH_TOKEN_USERNAME))
-        if len(parts) == 1:
+        if _fits_one_windows_entry(token):
             keyring.set_password(ref.refresh_service, REFRESH_TOKEN_USERNAME, token)
             _delete_chunks(ref, 0, old_count)
             return
+        size = REFRESH_TOKEN_CHUNK_SIZE
+        parts = [token[i : i + size] for i in range(0, len(token), size)]
         # Parts first, header last, so the first split write never exposes a
         # header without its parts. Replacing an already split token is not
         # atomic: a reader in another process can catch a mix of old and new

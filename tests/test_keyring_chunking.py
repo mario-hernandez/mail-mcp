@@ -150,3 +150,26 @@ def test_only_windows_splits_long_tokens(uncapped_backend, monkeypatch, platform
         # What code without the split layout reads is the token itself.
         assert uncapped_backend.store == {("mail-mcp:work:refresh_token", "oauth2"): LONG_TOKEN}
     assert keyring_store.get_refresh_token("work") == LONG_TOKEN
+
+
+@pytest.mark.parametrize(
+    ("length", "header"),
+    [(1000, None), (1001, None), (1280, None), (1281, "chunked:2"), (2001, "chunked:3")],
+)
+def test_windows_splits_only_what_does_not_fit(backend, length, header):
+    """A token that fits in one entry is stored exactly as older versions did.
+
+    Older processes still running read the main entry as the token itself; a
+    header there for a token that fitted would cost the account its sign-in.
+    """
+    token = "t" * length
+    keyring_store.set_refresh_token("work", token)
+    assert backend.store[("mail-mcp:work:refresh_token", "oauth2")] == (header or token)
+    assert keyring_store.get_refresh_token("work") == token
+
+
+def test_token_that_fits_again_drops_the_parts(backend):
+    keyring_store.set_refresh_token("work", LONG_TOKEN)
+    keyring_store.set_refresh_token("work", "z" * 1280)
+    assert _refresh_entries(backend, "work") == {"mail-mcp:work:refresh_token"}
+    assert keyring_store.get_refresh_token("work") == "z" * 1280

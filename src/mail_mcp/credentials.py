@@ -115,8 +115,9 @@ def resolve_auth(account: AccountModel) -> AuthCredential:
                     # the one Microsoft refused: keep it.
                     if not _is_stored_refresh_token(account.alias, refresh):
                         raise RuntimeError(
-                            f"the sign-in for {account.alias!r} was renewed by another "
-                            "mail-mcp process at the same time; try again."
+                            f"the stored sign-in for {account.alias!r} changed while this "
+                            "request ran (another mail-mcp process renewed or removed it); "
+                            "try again."
                         ) from exc
                     keyring_store.delete_refresh_token(account.alias)
                     oauth.clear_cache(account.alias)

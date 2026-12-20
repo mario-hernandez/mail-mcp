@@ -46,10 +46,11 @@ minor bump and are called out explicitly.
   and `keyring` stores UTF-16, so a refresh token over 1280 characters — the
   usual size for Microsoft 365 — failed with `WinError 1783` ("The stub
   received bad data") right after a successful sign-in and IMAP/SMTP check,
-  and `mail-mcp init` saved nothing. On Windows a long token is now split
-  across several keyring entries (`…:refresh_token` holds a `chunked:<n>`
-  header, the parts live in `…:refresh_token:0` … `:<n-1>`) and joined on
-  read. macOS and Linux keep the single entry, so nothing changes there.
+  and `mail-mcp init` saved nothing. On Windows a token that does not fit in
+  one entry is now split across several keyring entries (`…:refresh_token`
+  holds a `chunked:<n>` header, the parts live in `…:refresh_token:0` …
+  `:<n-1>`) and joined on read; a token that fits keeps the single entry.
+  macOS and Linux always keep the single entry, so nothing changes there.
 - **A refused refresh token no longer takes a good one with it.** When
   Microsoft answered `invalid_grant`, the stored token was deleted even if
   another mail-mcp process had just replaced it. It is now deleted only if it
